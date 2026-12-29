@@ -14,6 +14,7 @@ const digits=s=>String(s||'').replace(/\D/g,'');
 const active=r=>activeStatuses.has(r.status), money=n=>fmtMoney.format(Number(n||0));
 const create=(tag,classes,text)=>{const e=document.createElement(tag);if(classes)e.className=classes;if(text!=null)e.textContent=String(text);return e;};
 const notice=(el,msg,kind='')=>{el.hidden=!msg;el.textContent=msg||'';el.className='notice'+(kind?' '+kind:'');};
+let recoveryToken=null,recoveryReady=false;
 let month=monthStart(brToday()), selected='', slots=[], ready=false, loadVersion=0, adminRows=[], adminUser=false, session=null, adminLoading=false, adminLoadVersion=0, editId=null, editVersion=null;
 function demoRows(){try{return JSON.parse(localStorage.getItem(demoKey)||'[]');}catch{return [];}}
 function saveDemo(rows){localStorage.setItem(demoKey,JSON.stringify(rows));}
@@ -56,7 +57,64 @@ $('prev').addEventListener('click',()=>{month=monthOffset(month,-1);loadCalendar
 $('reserve-form').addEventListener('submit',async e=>{e.preventDefault();if(!selected||!ready)return;const form=e.currentTarget,f=new FormData(form),phone=digits(f.get('phone'));if(phone.length!==10&&phone.length!==11){notice($('reserve-response'),'Informe o WhatsApp com DDD (10 ou 11 números).','error');return;}const row={event_date:selected,customer_name:String(f.get('customer_name')).trim(),phone,event_type:f.get('event_type'),notes:String(f.get('notes')).trim()};if(row.customer_name.length<2){notice($('reserve-response'),'Informe seu nome completo.','error');return;}const b=$('reserve-submit');b.disabled=true;b.textContent='Enviando…';try{await api.submit(row);form.reset();clearSelection();await loadCalendar({keep:true});notice($('reserve-response'),online?'Solicitação enviada! A data está em análise. Aguarde o contato do salão para confirmação.':'Solicitação simulada. Confira o pedido no painel de demonstração.','success');}catch(err){notice($('reserve-response'),message(err),'error');if(err.code==='23505')loadCalendar({keep:true});}finally{b.disabled=false;b.textContent='Solicitar reserva →';}});
 function displayView(admin){$('public-view').hidden=admin;$('admin-view').hidden=!admin;$('public-nav').classList.toggle('nav-active',!admin);$('admin-nav').classList.toggle('nav-active',admin);if(!admin){loadCalendar({keep:true});}else if(adminUser){showAdmin();}else showLogin();}
 $('public-nav').onclick=()=>{location.hash='agenda';};$('admin-nav').onclick=()=>{location.hash='admin';};window.addEventListener('hashchange',()=>displayView(location.hash==='#admin'));
-function showLogin(){adminUser=false;adminRows=[];$('admin-panel').hidden=true;$('reservation-list').replaceChildren();$('login-panel').hidden=false;}
+function loginMode(mode='login'){
+  $('login-form').hidden=mode!=='login'||!online;
+  $('recover-open').hidden=mode!=='login'||!online;
+  $('recovery-form').hidden=mode!=='request';
+  $('password-form').hidden=mode!=='password';
+  $('demo-login').hidden=online;
+  const title=$('login-panel').querySelector('h1'), desc=$('login-panel').querySelector('p');
+  title.textContent=mode==='password'?'Defina sua nova senha.':mode==='request'?'Recupere seu acesso.':'Bem-vindo de volta.';
+  desc.textContent=mode==='password'?'Escolha uma senha para acessar a área administrativa.':mode==='request'?'Enviaremos um link de recuperação para o e-mail cadastrado.':'Entre para administrar as datas e solicitações do espaço.';
+}
+function showLogin(){adminUser=false;adminRows=[];$('admin-panel').hidden=true;$('reservation-list').replaceChildren();$('login-panel').hidden=false;loginMode(recoveryReady&&recoveryToken?'password':'login');}
+$('recover-open').onclick=()=>{notice($('login-response'),'');const previous=$('login-form').elements.email.value;$('recovery-form').elements.email.value=previous;loginMode('request');};
+$('recovery-back').onclick=()=>{loginMode('login');notice($('login-response'),'');};
+$('recovery-form').addEventListener('submit',async e=>{
+  e.preventDefault();if(!online)return;
+  const f=e.currentTarget, email=f.elements.email.value.trim(), b=$('recovery-submit');
+  b.disabled=true;notice($('login-response'),'');
+  try{
+    await request('/auth/v1/recover?redirect_to='+encodeURIComponent(location.origin+'/'),{method:'POST',body:{email}});
+    notice($('login-response'),'Se o e-mail estiver cadastrado, você receberá um link para definir sua senha. Confira a caixa de entrada e o spam.','success');
+  }catch(err){notice($('login-response'),err.status===429?'Aguarde um minuto antes de pedir outro link.':'Não foi possível enviar o link. Confira o endereço e a configuração de e-mail do Supabase.','error');}
+  finally{b.disabled=false;}
+});
+$('password-cancel').onclick=()=>{recoveryToken=null;recoveryReady=false;$('password-form').reset();showLogin();notice($('login-response'),'');};
+$('password-form').addEventListener('submit',async e=>{
+  e.preventDefault();const form=e.currentTarget,b=$('password-submit');
+  if(!recoveryReady||!recoveryToken){notice($('login-response'),'O link não é mais válido. Solicite outro.','error');return;}
+  const password=form.elements.password.value,confirmation=form.elements.confirm_password.value;
+  if(password!==confirmation||password.length<10){notice($('login-response'),'As senhas devem coincidir e ter pelo menos 10 caracteres.','error');return;}
+  b.disabled=true;notice($('login-response'),'');
+  try{
+    await request('/auth/v1/user',{method:'PUT',token:recoveryToken,body:{password}});
+    try{await request('/auth/v1/logout',{method:'POST',token:recoveryToken});}catch{}
+    recoveryToken=null;recoveryReady=false;storeSession(null);form.reset();showLogin();
+    notice($('login-response'),'Senha definida! Entre agora com seu e-mail e a nova senha.','success');
+  }catch(err){
+    notice($('login-response'),err.status===401?'O link expirou. Solicite um novo link.':'Não foi possível salvar a senha. Escolha uma senha diferente e tente novamente.','error');
+  }finally{b.disabled=false;}
+});
+async function handlePasswordRedirect(){
+  const params=new URLSearchParams(location.hash.slice(1));
+  if(!params.has('access_token')&&!params.has('error')&&!params.has('error_code'))return false;
+  const type=params.get('type'), candidate=params.get('access_token');
+  // Remove os tokens da URL antes de qualquer requisição. Nunca os armazene no navegador.
+  history.replaceState(null,'',location.pathname+'#admin');
+  storeSession(null);adminUser=false;displayView(true);
+  if(!online||!candidate||!['recovery','invite'].includes(type)){
+    notice($('login-response'),'Link inválido ou expirado. Solicite um novo link para criar sua senha.','error');return true;
+  }
+  notice($('login-response'),'Validando o link seguro…');
+  try{
+    const user=await request('/auth/v1/user',{token:candidate});
+    const admins=await request('/rest/v1/admin_users?select=user_id',{token:candidate});
+    if(!user?.id||!Array.isArray(admins)||!admins.some(a=>a.user_id===user.id))throw Error('Acesso não autorizado');
+    recoveryToken=candidate;recoveryReady=true;loginMode('password');notice($('login-response'),'');
+  }catch{recoveryToken=null;recoveryReady=false;loginMode('login');notice($('login-response'),'Este link expirou ou a conta não possui autorização administrativa. Solicite outro link.','error');}
+  return true;
+}
 function showAdmin(){adminUser=true;$('login-panel').hidden=true;$('admin-panel').hidden=false;if(!$('admin-month').value)$('admin-month').value=month.slice(0,7);loadAdmin();}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();if(!online){notice($('login-response'),'O banco não está configurado. Use o painel de demonstração.','error');return;}const form=e.currentTarget,f=new FormData(form),b=$('login-button');b.disabled=true;notice($('login-response'),'');try{const data=await request('/auth/v1/token?grant_type=password',{method:'POST',body:{email:String(f.get('email')).trim(),password:String(f.get('password'))}});storeSession(data);if(!await api.validateAdmin()){storeSession(null);notice($('login-response'),'Conta autenticada, mas sem acesso à administração.','error');return;}form.reset();showAdmin();}catch{storeSession(null);notice($('login-response'),'Não foi possível entrar. Confira o e-mail, senha e autorização da conta.','error');}finally{b.disabled=false;}});
 $('demo-login').onclick=()=>{if(!online)showAdmin();};
@@ -71,6 +129,6 @@ function openEdit(row){const f=$('edit-form');f.reset();editId=row?.id||null;edi
 $('manual-new').onclick=()=>openEdit(null);$('close-edit').onclick=()=>$('edit-dialog').close();$('edit-form').elements.status.onchange=editBlock;
 $('edit-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget.elements,blocked=f.status.value==='blocked';const row={event_date:f.event_date.value,status:f.status.value,customer_name:blocked?'':f.customer_name.value.trim(),phone:blocked?'':digits(f.phone.value),event_type:blocked?'Bloqueio':f.event_type.value,notes:f.notes.value.trim(),total:blocked?0:Number(f.total.value),deposit:blocked?0:Number(f.deposit.value)};if(!blocked&&(row.customer_name.length<2||![10,11].includes(row.phone.length)||row.deposit>row.total)){notice($('edit-response'),'Verifique nome, telefone com DDD e valores. O sinal não pode exceder o total.','error');return;}const b=$('edit-submit');b.disabled=true;try{await api.upsert(row,editId,editVersion);$('edit-dialog').close();$('admin-month').value=row.event_date.slice(0,7);await loadAdmin();notice($('admin-response'),'Registro salvo.','success');}catch(err){notice($('edit-response'),message(err),'error');}finally{b.disabled=false;}});
 $('print').onclick=async()=>{month=$('admin-month').value+'-01';history.replaceState(null,'','#agenda');displayView(false);await loadCalendar();if(ready)window.print();};
-async function init(){if(!online){$('demo-banner').hidden=false;$('demo-login').hidden=false;$('login-form').hidden=true;}else{try{session=JSON.parse(sessionStorage.getItem(sessionKey)||'null');if(session)adminUser=await api.validateAdmin();if(!adminUser)storeSession(null);}catch{storeSession(null);}}displayView(location.hash==='#admin');}
+async function init(){if(await handlePasswordRedirect())return;if(!online){$('demo-banner').hidden=false;$('demo-login').hidden=false;$('login-form').hidden=true;}else{try{session=JSON.parse(sessionStorage.getItem(sessionKey)||'null');if(session)adminUser=await api.validateAdmin();if(!adminUser)storeSession(null);}catch{storeSession(null);}}displayView(location.hash==='#admin');}
 setInterval(()=>{if(!document.hidden&&!$('public-view').hidden)loadCalendar({keep:true});},60000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!$('public-view').hidden)loadCalendar({keep:true});});init();
