@@ -22,7 +22,7 @@ select id from auth.users where id = 'UUID_DO_USUARIO'::uuid;
 Não há cadastro público de administradores. O painel usa login com senha e verifica o UUID na lista do banco. Para organização do salão, desative a inscrição pública de novos usuários em Authentication → Providers → Email se não for necessária. Não modifique o schema auth diretamente. Configure o e-mail de recuperação e procedimentos de redefinição de senha no Supabase Studio.
 
 ## Hospedagem gratuita
-A aplicação é estática. Use Cloudflare Pages no plano Free, conectando o repositório, Framework preset: None, sem comando de build e diretório de saída `.`. A URL `pages.dev` dispensa compra de domínio. Confirme os limites e permaneça no plano gratuito. Não use GitHub Pages para hospedar um site direcionado a atividade comercial, conforme as condições do serviço. O GitHub serve para versionar o código.
+O projeto está preparado para Cloudflare Workers com Static Assets. O arquivo `wrangler.jsonc` aponta para o diretório raiz e `.assetsignore` limita a publicação aos arquivos de frontend e cabeçalhos HTTP. Em Workers Builds, selecione a branch `main`, sem comando de build, e use `npx wrangler deploy` como comando de implantação. A URL `workers.dev` dispensa compra de domínio. Permaneça no plano gratuito; não contrate serviços adicionais. O GitHub é o repositório e o Supabase mantém as reservas.
 
 ## Verificação local
 Sirva o diretório com `python3 -m http.server 8080` e acesse `http://localhost:8080`. Com URL/chave vazias em `config.js`, a interface funciona em demonstração local e exibe o aviso de que não há dados compartilhados. Com configuração preenchida, consulta o Supabase. Não use dados reais na demonstração.

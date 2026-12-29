@@ -1,0 +1,7 @@
+# Publicar somente os arquivos da agenda.
+*
+!index.html
+!style.css
+!app.js
+!config.js
+!_headers
