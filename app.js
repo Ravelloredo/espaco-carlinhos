@@ -15,12 +15,23 @@ const active=r=>activeStatuses.has(r.status), money=n=>fmtMoney.format(Number(n|
 const create=(tag,classes,text)=>{const e=document.createElement(tag);if(classes)e.className=classes;if(text!=null)e.textContent=String(text);return e;};
 const notice=(el,msg,kind='')=>{el.hidden=!msg;el.textContent=msg||'';el.className='notice'+(kind?' '+kind:'');};
 let recoveryToken=null,recoveryReady=false;
+const defaultWeekly=[550,400,400,400,400,550,550];
+const weekdayNames=['Domingo','Segunda','Terça','Quarta','Quinta','Sexta','Sábado'];
+let publicRules=null, adminRules=null, rulesVersion=0, settingsBusy=false, settingsTab=false;
+function demoPricing(){try{return JSON.parse(localStorage.getItem('carlinhos-demo-rules-v1')||'null')||{weekly:defaultWeekly.map((amount,weekday)=>({weekday,amount})),special:[],closures:[]};}catch{return {weekly:defaultWeekly.map((amount,weekday)=>({weekday,amount})),special:[],closures:[]};}}
+function saveDemoPricing(r){localStorage.setItem('carlinhos-demo-rules-v1',JSON.stringify(r));}
+function rateFor(r,key){if(!r)return null;const v=r.special.find(x=>x.event_date===key)?.amount??r.weekly.find(x=>Number(x.weekday)===dateObj(key).getUTCDay())?.amount;return v==null||!Number.isFinite(Number(v))?null:Number(v);}
+function closed(r,key,scope){return Boolean(r?.closures.some(x=>x.scope===scope&&x.start_date===(scope==='month'?monthStart(key):key)));}
+function closedDate(r,key){return closed(r,key,'month')||closed(r,key,'day');}
+function datePrice(r,key){const n=rateFor(r,key);return n===null?'Preço indisponível':money(n);}
+function priceRange(m,col){return new URLSearchParams([['select','*'],[col,'gte.'+m],[col,'lt.'+monthOffset(m,1)]]);}
+
 let month=monthStart(brToday()), selected='', slots=[], ready=false, loadVersion=0, adminRows=[], adminUser=false, session=null, adminLoading=false, adminLoadVersion=0, editId=null, editVersion=null;
 function demoRows(){try{return JSON.parse(localStorage.getItem(demoKey)||'[]');}catch{return [];}}
 function saveDemo(rows){localStorage.setItem(demoKey,JSON.stringify(rows));}
 function sorted(rows){return rows.sort((a,b)=>a.event_date.localeCompare(b.event_date));}
 function duplicate(){let e=new Error('Esta data não está mais disponível. Escolha outra data.');e.code='23505';return e;}
-function message(e){if(e.code==='23505')return 'Esta data já foi reservada ou está em análise. Escolha outra data.';if(e.code==='42501')return 'Acesso não permitido. Entre com uma conta administrativa autorizada.';if(e.code==='23514'||e.code==='22001')return 'Verifique os dados preenchidos e tente novamente.';if(e.status===401||e.status===403)return 'A sessão pode ter expirado ou o acesso foi negado.';if(e.status===429)return 'Muitas tentativas. Aguarde e tente novamente.';return e.friendly||'Não foi possível concluir. Confira sua conexão e tente novamente.';}
+function message(e){if(e.code==='P0001')return 'Esta data foi fechada para locação. Escolha outra data.';if(e.code==='23505')return 'Esta data já foi reservada ou está em análise. Escolha outra data.';if(e.code==='42501')return 'Acesso não permitido. Entre com uma conta administrativa autorizada.';if(e.code==='23514'||e.code==='22001')return 'Verifique os dados preenchidos e tente novamente.';if(e.status===401||e.status===403)return 'A sessão pode ter expirado ou o acesso foi negado.';if(e.status===429)return 'Muitas tentativas. Aguarde e tente novamente.';return e.friendly||'Não foi possível concluir. Confira sua conexão e tente novamente.';}
 async function request(path,{method='GET',body,token,prefer}={}){
   const headers={apikey:config.publishableKey,Accept:'application/json'};
   if(token)headers.Authorization='Bearer '+token;
@@ -34,8 +45,29 @@ async function request(path,{method='GET',body,token,prefer}={}){
 function storeSession(data){session=data?{access_token:data.access_token,refresh_token:data.refresh_token,expires_at:data.expires_at||Math.floor(Date.now()/1000)+(data.expires_in||3600)}:null;try{if(session)sessionStorage.setItem(sessionKey,JSON.stringify(session));else sessionStorage.removeItem(sessionKey);}catch{}}
 async function token(){if(!session)throw Object.assign(new Error('Sessão encerrada'),{status:401});if(session.expires_at<Math.floor(Date.now()/1000)+60){try{storeSession(await request('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:{refresh_token:session.refresh_token}}));}catch(e){storeSession(null);showLogin();throw e;}}return session.access_token;}
 const api={
+  async settings(m){
+    if(!online){const r=demoPricing();return {...r,special:r.special.filter(x=>monthStart(x.event_date)===m),closures:r.closures.filter(x=>monthStart(x.start_date)===m)};}
+    const [weekly,special,closures]=await Promise.all([request('/rest/v1/weekly_prices?select=weekday,amount&order=weekday.asc'),request('/rest/v1/special_prices?'+priceRange(m,'event_date')),request('/rest/v1/calendar_closures?'+priceRange(m,'start_date'))]);
+    if(!Array.isArray(weekly)||weekly.length!==7||!Array.isArray(special)||!Array.isArray(closures))throw Error('Configuração indisponível');
+    return {weekly,special,closures};
+  },
+  async setWeekly(weekday,amount){
+    if(!online){const r=demoPricing();r.weekly=r.weekly.map(x=>x.weekday===weekday?{weekday,amount}:x);saveDemoPricing(r);return;}
+    await request('/rest/v1/weekly_prices?weekday=eq.'+weekday,{method:'PATCH',body:{amount},token:await token(),prefer:'return=minimal'});
+  },
+  async setSpecial(date,amount){
+    if(!online){const r=demoPricing();r.special=r.special.filter(x=>x.event_date!==date);if(amount!==null)r.special.push({event_date:date,amount});saveDemoPricing(r);return;}
+    const jwt=await token();if(amount===null){await request('/rest/v1/special_prices?event_date=eq.'+date,{method:'DELETE',token:jwt,prefer:'return=minimal'});return;}
+    await request('/rest/v1/special_prices?on_conflict=event_date',{method:'POST',body:{event_date:date,amount},token:jwt,prefer:'resolution=merge-duplicates,return=minimal'});
+  },
+  async setClosure(scope,date,enabled){
+    date=scope==='month'?monthStart(date):date;
+    if(!online){const r=demoPricing();r.closures=r.closures.filter(x=>x.scope!==scope||x.start_date!==date);if(enabled)r.closures.push({scope,start_date:date});saveDemoPricing(r);return;}
+    const jwt=await token();if(enabled)await request('/rest/v1/calendar_closures?on_conflict=scope,start_date',{method:'POST',body:{scope,start_date:date},token:jwt,prefer:'resolution=ignore-duplicates,return=minimal'});
+    else await request('/rest/v1/calendar_closures?scope=eq.'+scope+'&start_date=eq.'+date,{method:'DELETE',token:jwt,prefer:'return=minimal'});
+  },
   async availability(m){if(!online)return demoRows().filter(r=>active(r)&&r.event_date>=m&&r.event_date<monthOffset(m,1)).map(({event_date,status})=>({event_date,status}));let q=range(m);q.set('select','event_date,status');return await request('/rest/v1/reservations?'+q);},
-  async submit(row){if(!online){let rows=demoRows();if(rows.some(r=>r.event_date===row.event_date&&active(r)))throw duplicate();rows.push({...row,id:crypto.randomUUID(),status:'pending',total:0,deposit:0,created_at:new Date().toISOString(),updated_at:new Date().toISOString()});saveDemo(rows);return;}await request('/rest/v1/reservations',{method:'POST',body:row,prefer:'return=minimal'});},
+  async submit(row){if(!online){let rows=demoRows();if(rows.some(r=>r.event_date===row.event_date&&active(r)))throw duplicate();if(closedDate(demoPricing(),row.event_date))throw Object.assign(Error('Fechada'),{code:'P0001'});rows.push({...row,id:crypto.randomUUID(),status:'pending',total:rateFor(demoPricing(),row.event_date)??0,deposit:0,created_at:new Date().toISOString(),updated_at:new Date().toISOString()});saveDemo(rows);return;}await request('/rest/v1/reservations',{method:'POST',body:row,prefer:'return=minimal'});},
   async list(m){if(!online)return sorted(demoRows().filter(r=>r.event_date>=m&&r.event_date<monthOffset(m,1)));let q=range(m);q.set('select','*');q.set('order','event_date.asc,created_at.desc');return await request('/rest/v1/reservations?'+q,{token:await token()});},
   async validateAdmin(){if(!online)return adminUser;const r=await request('/rest/v1/admin_users?select=user_id',{token:await token()});return Array.isArray(r)&&r.length===1;},
   async upsert(row,id,version){if(!online){const rows=demoRows();if(active(row)&&rows.some(r=>r.id!==id&&active(r)&&r.event_date===row.event_date))throw duplicate();if(id){const i=rows.findIndex(r=>r.id===id);if(i<0||rows[i].updated_at!==version)throw Object.assign(new Error(),{friendly:'A reserva mudou. Atualize o painel.'});rows[i]={...rows[i],...row,updated_at:new Date().toISOString()};}else rows.push({...row,id:crypto.randomUUID(),created_at:new Date().toISOString(),updated_at:new Date().toISOString()});saveDemo(rows);return;}
@@ -44,17 +76,34 @@ const api={
 };
 function renderCalendar(){
   const d=dateObj(month), y=d.getUTCFullYear(),m=d.getUTCMonth(),first=d.getUTCDay(),days=new Date(Date.UTC(y,m+1,0)).getUTCDate(),today=brToday();
+  const monthClosed=ready&&closed(publicRules,month,'month');
   $('month-title').textContent=fmtMonth.format(d);$('prev').disabled=month<=monthStart(today);$('next').disabled=month>=monthOffset(monthStart(today),24);
+  notice($('closed-month-note'),monthClosed?'Este mês ainda não está aberto para locação. Consulte outra data.':'');
   const grid=$('calendar');grid.replaceChildren();let available=0;
   for(let i=0;i<first;i++)grid.append(create('div','day-empty'));
-  for(let day=1;day<=days;day++){const key=dateKey(y,m,day);const s=slots.find(r=>r.event_date===key)?.status;const past=key<today;const state=!ready?'loading':past?'past':s||'available';const b=create('button','day '+state+(selected===key?' selected':''),day);b.type='button';b.disabled=!ready||past||Boolean(s);b.dataset.date=key;b.setAttribute('aria-label',fmtDate.format(dateObj(key))+': '+(!ready?'Carregando':past?'Data passada':s?labels[s]:'Disponível'));b.setAttribute('aria-pressed',String(selected===key));if(state==='pending'||state==='approved'||state==='blocked')b.append(create('span','status-mark',state==='pending'?'●':'×'));if(!b.disabled){available++;b.addEventListener('click',()=>choose(key));}grid.append(b);}
-  $('calendar-summary').textContent=ready?`${available} ${available===1?'dia disponível':'dias disponíveis'} neste mês`:'Consultando disponibilidade…';
+  for(let day=1;day<=days;day++){
+    const key=dateKey(y,m,day),s=slots.find(r=>r.event_date===key)?.status,past=key<today,blocked=closedDate(publicRules,key),price=rateFor(publicRules,key);
+    const state=!ready?'loading':past?'past':s||(blocked?'blocked':price===null?'loading':'available');
+    const b=create('button','day '+state+(selected===key?' selected':''));b.type='button';b.disabled=state!=='available';b.dataset.date=key;
+    const desc=!ready?'Carregando':past?'Data passada':s?labels[s]:blocked?'Fechada para locação':price===null?'Preço indisponível':'Disponível, '+money(price);
+    b.setAttribute('aria-label',fmtDate.format(dateObj(key))+': '+desc);b.setAttribute('aria-pressed',String(selected===key));
+    b.append(create('span','day-number',day));
+    if(state==='pending'||state==='approved'||state==='blocked')b.append(create('span','status-mark',state==='pending'?'●':'×'));
+    if(!b.disabled){available++;b.append(create('span','day-price','R$ '+price.toLocaleString('pt-BR',{maximumFractionDigits:2})));b.addEventListener('click',()=>choose(key));}
+    grid.append(b);
+  }
+  $('calendar-summary').textContent=ready?(monthClosed?'Mês fechado para locação':available+' '+(available===1?'dia disponível':'dias disponíveis')+' neste mês'):'Consultando disponibilidade…';
 }
-function choose(key){selected=key;renderCalendar();const hint=$('selection-hint');const icon=create('div','date-icon',String(dateObj(key).getUTCDate()));const info=create('div');info.append(create('strong','',fmtDate.format(dateObj(key))),create('p','','Data selecionada. Preencha os dados abaixo.'));hint.replaceChildren(icon,info);$('reserve-fields').disabled=false;notice($('reserve-response'),'');if(window.innerWidth<700)$('reservation-panel')?.scrollIntoView({behavior:'smooth'});}
+function showSelectedPrice(key){const hint=$('selection-hint'),icon=create('div','date-icon',String(dateObj(key).getUTCDate())),info=create('div');info.append(create('strong','',fmtDate.format(dateObj(key))),create('p','selected-price','Valor da locação: '+datePrice(publicRules,key)),create('p','','Preencha seus dados para solicitar a reserva.'));hint.replaceChildren(icon,info);}
+function choose(key){if(!ready||closedDate(publicRules,key)||rateFor(publicRules,key)===null)return;selected=key;renderCalendar();showSelectedPrice(key);$('reserve-fields').disabled=false;notice($('reserve-response'),'');if(window.innerWidth<700)$('reservation-panel')?.scrollIntoView({behavior:'smooth'});}
 function clearSelection(){selected='';$('reserve-fields').disabled=true;$('selection-hint').replaceChildren(create('div','date-icon','▣'));const info=create('div');info.append(create('strong','','Escolha sua data'),create('p','','Selecione um dia disponível na agenda.'));$('selection-hint').append(info);}
-async function loadCalendar({keep=false}={}){const version=++loadVersion,m=month;if(!keep){ready=false;slots=[];clearSelection();renderCalendar();}notice($('calendar-error'),'');try{const result=await api.availability(m);if(version!==loadVersion)return;if(!Array.isArray(result))throw Error('Resposta inválida');slots=result;ready=true;if(selected&&slots.some(r=>r.event_date===selected&&active(r)))clearSelection();renderCalendar();}catch(e){if(version!==loadVersion)return;ready=false;clearSelection();renderCalendar();notice($('calendar-error'),'Não foi possível consultar a agenda. Tente atualizar antes de solicitar uma data.','error');}}
+async function loadCalendar({keep=false}={}){
+  const version=++loadVersion,m=month;if(!keep){ready=false;slots=[];publicRules=null;clearSelection();renderCalendar();}notice($('calendar-error'),'');
+  try{const [result,rules]=await Promise.all([api.availability(m),api.settings(m)]);if(version!==loadVersion)return;if(!Array.isArray(result))throw Error('Resposta inválida');slots=result;publicRules=rules;ready=true;if(selected&&(closedDate(rules,selected)||rateFor(rules,selected)===null||slots.some(r=>r.event_date===selected&&active(r))))clearSelection();else if(selected)showSelectedPrice(selected);renderCalendar();}
+  catch(e){if(version!==loadVersion)return;ready=false;publicRules=null;clearSelection();renderCalendar();notice($('calendar-error'),'Não foi possível consultar a agenda e os valores. Tente atualizar antes de solicitar uma data.','error');}
+}
 $('prev').addEventListener('click',()=>{month=monthOffset(month,-1);loadCalendar();});$('next').addEventListener('click',()=>{month=monthOffset(month,1);loadCalendar();});$('refresh').addEventListener('click',()=>loadCalendar({keep:true}));
-$('reserve-form').addEventListener('submit',async e=>{e.preventDefault();if(!selected||!ready)return;const form=e.currentTarget,f=new FormData(form),phone=digits(f.get('phone'));if(phone.length!==10&&phone.length!==11){notice($('reserve-response'),'Informe o WhatsApp com DDD (10 ou 11 números).','error');return;}const row={event_date:selected,customer_name:String(f.get('customer_name')).trim(),phone,event_type:f.get('event_type'),notes:String(f.get('notes')).trim()};if(row.customer_name.length<2){notice($('reserve-response'),'Informe seu nome completo.','error');return;}const b=$('reserve-submit');b.disabled=true;b.textContent='Enviando…';try{await api.submit(row);form.reset();clearSelection();await loadCalendar({keep:true});notice($('reserve-response'),online?'Solicitação enviada! A data está em análise. Aguarde o contato do salão para confirmação.':'Solicitação simulada. Confira o pedido no painel de demonstração.','success');}catch(err){notice($('reserve-response'),message(err),'error');if(err.code==='23505')loadCalendar({keep:true});}finally{b.disabled=false;b.textContent='Solicitar reserva →';}});
+$('reserve-form').addEventListener('submit',async e=>{e.preventDefault();if(!selected||!ready)return;const form=e.currentTarget,f=new FormData(form),phone=digits(f.get('phone'));if(phone.length!==10&&phone.length!==11){notice($('reserve-response'),'Informe o WhatsApp com DDD (10 ou 11 números).','error');return;}const row={event_date:selected,customer_name:String(f.get('customer_name')).trim(),phone,event_type:f.get('event_type'),notes:String(f.get('notes')).trim()};if(row.customer_name.length<2){notice($('reserve-response'),'Informe seu nome completo.','error');return;}const b=$('reserve-submit');b.disabled=true;b.textContent='Enviando…';try{await api.submit(row);form.reset();clearSelection();await loadCalendar({keep:true});notice($('reserve-response'),online?'Solicitação enviada! A data está em análise. Aguarde o contato do salão para confirmação.':'Solicitação simulada. Confira o pedido no painel de demonstração.','success');}catch(err){notice($('reserve-response'),message(err),'error');if(['23505','P0001','42501'].includes(err.code))loadCalendar({keep:true});}finally{b.disabled=false;b.textContent='Solicitar reserva →';}});
 function displayView(admin){$('public-view').hidden=admin;$('admin-view').hidden=!admin;$('public-nav').classList.toggle('nav-active',!admin);$('admin-nav').classList.toggle('nav-active',admin);if(!admin){loadCalendar({keep:true});}else if(adminUser){showAdmin();}else showLogin();}
 $('public-nav').onclick=()=>{location.hash='agenda';};$('admin-nav').onclick=()=>{location.hash='admin';};window.addEventListener('hashchange',()=>displayView(location.hash==='#admin'));
 function loginMode(mode='login'){
@@ -67,7 +116,7 @@ function loginMode(mode='login'){
   title.textContent=mode==='password'?'Defina sua nova senha.':mode==='request'?'Recupere seu acesso.':'Bem-vindo de volta.';
   desc.textContent=mode==='password'?'Escolha uma senha para acessar a área administrativa.':mode==='request'?'Enviaremos um link de recuperação para o e-mail cadastrado.':'Entre para administrar as datas e solicitações do espaço.';
 }
-function showLogin(){adminUser=false;adminRows=[];$('admin-panel').hidden=true;$('reservation-list').replaceChildren();$('login-panel').hidden=false;loginMode(recoveryReady&&recoveryToken?'password':'login');}
+function showLogin(){adminUser=false;adminRows=[];adminRules=null;settingsTab=false;++rulesVersion;$('admin-panel').hidden=true;$('reservation-list').replaceChildren();$('login-panel').hidden=false;loginMode(recoveryReady&&recoveryToken?'password':'login');}
 $('recover-open').onclick=()=>{notice($('login-response'),'');const previous=$('login-form').elements.email.value;$('recovery-form').elements.email.value=previous;loginMode('request');};
 $('recovery-back').onclick=()=>{loginMode('login');notice($('login-response'),'');};
 $('recovery-form').addEventListener('submit',async e=>{
@@ -115,7 +164,50 @@ async function handlePasswordRedirect(){
   }catch{recoveryToken=null;recoveryReady=false;loginMode('login');notice($('login-response'),'Este link expirou ou a conta não possui autorização administrativa. Solicite outro link.','error');}
   return true;
 }
-function showAdmin(){adminUser=true;$('login-panel').hidden=true;$('admin-panel').hidden=false;if(!$('admin-month').value)$('admin-month').value=month.slice(0,7);loadAdmin();}
+function setAdminTab(settings){
+  settingsTab=settings;$('settings-panel').hidden=!settings;$('reservations-panel').hidden=settings;$('reservation-metrics').hidden=settings;
+  for(const [id,on] of [['tab-reservations',!settings],['tab-settings',settings]]){$(id).className=on?'primary':'secondary';$(id).setAttribute('aria-pressed',String(on));}
+  if(settings){if(!$('settings-month').value)$('settings-month').value=month.slice(0,7);loadSettings();}else loadAdmin();
+}
+function showAdmin(){adminUser=true;$('login-panel').hidden=true;$('admin-panel').hidden=false;if(!$('admin-month').value)$('admin-month').value=month.slice(0,7);setAdminTab(settingsTab);}
+function ruleMonth(){return $('settings-month').value+'-01';}
+function ruleDate(){return $('settings-date').value;}
+function alignRuleDate(){const m=ruleMonth();if(!/^\d{4}-\d{2}-01$/.test(m))return false;const end=dateObj(monthOffset(m,1));end.setUTCDate(0);$('settings-date').min=m;$('settings-date').max=end.toISOString().slice(0,10);if(!ruleDate()||monthStart(ruleDate())!==m)$('settings-date').value=monthStart(brToday())===m?brToday():m;return true;}
+function renderRuleDay(){
+  if(!adminRules)return;const d=ruleDate();if(!d||monthStart(d)!==ruleMonth())return;
+  const dayClosed=closed(adminRules,d,'day'),monthClosed=closed(adminRules,d,'month'),special=adminRules.special.find(x=>x.event_date===d);
+  $('day-rule-status').textContent=(dayClosed?'Data fechada individualmente':monthClosed?'Fechada pelo mês':'Aberta para pedidos se não houver reserva')+' · '+datePrice(adminRules,d);
+  $('toggle-day').textContent=dayClosed?'Liberar data':'Bloquear data';$('special-amount').value=special?.amount??rateFor(adminRules,d)??'';$('clear-special').disabled=!special;
+}
+function renderSettings(){
+  const r=adminRules,m=ruleMonth();if(!r)return;
+  const weekly=$('weekly-fields');weekly.replaceChildren();for(let i=0;i<7;i++){const label=create('label','',weekdayNames[i]),input=create('input');input.type='number';input.min='0';input.max='99999999.99';input.step='0.01';input.required=true;input.name='weekday-'+i;input.value=r.weekly.find(x=>Number(x.weekday)===i)?.amount??'';label.append(input);weekly.append(label);}
+  const monthClosed=closed(r,m,'month');$('month-status').textContent=monthClosed?'Mês fechado para novos pedidos':'Mês aberto para novos pedidos';$('toggle-month').textContent=monthClosed?'Liberar mês':'Bloquear mês';
+  alignRuleDate();renderRuleDay();const list=$('rule-list');list.replaceChildren();
+  const dates=[...new Set([...r.special.map(x=>x.event_date),...r.closures.filter(x=>x.scope==='day').map(x=>x.start_date)])].sort();
+  if(!dates.length)list.append(create('p','empty-state','Nenhum preço especial ou bloqueio individual neste mês.'));
+  for(const d of dates){const special=r.special.find(x=>x.event_date===d),blocked=closed(r,d,'day'),row=create('div','rule-row'),info=create('div');info.append(create('strong','',fmtDate.format(dateObj(d))),create('p','', [blocked?'Data bloqueada':'',special?'Preço especial: '+money(special.amount):''].filter(Boolean).join(' · ')));const b=create('button','secondary','Editar');b.type='button';b.onclick=()=>{$('settings-date').value=d;renderRuleDay();$('settings-date').focus();};row.append(info,b);list.append(row);}
+}
+async function loadSettings(){
+  if(!adminUser||!alignRuleDate())return false;const m=ruleMonth(),version=++rulesVersion;$('settings-fields').disabled=true;adminRules=null;
+  try{const r=await api.settings(m);if(version!==rulesVersion||!adminUser)return false;adminRules=r;renderSettings();$('settings-fields').disabled=false;return true;}
+  catch(e){if(version===rulesVersion){notice($('settings-response'),'Não foi possível carregar as regras. Atualize antes de editar.','error');}return false;}
+}
+async function saveRule(action,msg){
+  if(!adminUser||settingsBusy||!adminRules)return;settingsBusy=true;$('settings-fields').disabled=true;$('settings-refresh').disabled=true;notice($('settings-response'),'');
+  try{await action();const ok=await loadSettings();if(ok)notice($('settings-response'),msg,'success');if(!$('public-view').hidden)loadCalendar({keep:true});}
+  catch(e){await loadSettings();notice($('settings-response'),message(e),'error');}
+  finally{settingsBusy=false;$('settings-refresh').disabled=false;}
+}
+$('tab-reservations').onclick=()=>setAdminTab(false);$('tab-settings').onclick=()=>setAdminTab(true);
+$('settings-refresh').onclick=()=>{notice($('settings-response'),'');loadSettings();};
+$('settings-month').onchange=()=>{notice($('settings-response'),'');loadSettings();};
+$('settings-date').onchange=renderRuleDay;
+$('toggle-month').onclick=()=>{if(!adminRules)return;const m=ruleMonth(),block=!closed(adminRules,m,'month');if(block&&!window.confirm('Fechar o mês para novos pedidos? Reservas já existentes serão mantidas.'))return;saveRule(()=>api.setClosure('month',m,block),block?'Mês fechado.':'Mês liberado; bloqueios de datas e reservas existentes permanecem.');};
+$('toggle-day').onclick=()=>{if(!adminRules)return;const d=ruleDate();if(!d||monthStart(d)!==ruleMonth())return;const block=!closed(adminRules,d,'day');saveRule(()=>api.setClosure('day',d,block),block?'Data bloqueada.':'Bloqueio individual removido.');};
+$('weekly-form').onsubmit=e=>{e.preventDefault();if(!adminRules)return;const vals=Array.from({length:7},(_,i)=>({weekday:i,amount:Number(e.currentTarget.elements['weekday-'+i].value)}));const changed=vals.filter(x=>x.amount!==Number(adminRules.weekly.find(y=>Number(y.weekday)===x.weekday)?.amount));saveRule(()=>Promise.all(changed.map(x=>api.setWeekly(x.weekday,x.amount))),'Valores semanais salvos.');};
+$('special-form').onsubmit=e=>{e.preventDefault();const d=ruleDate(),amount=Number($('special-amount').value);if(!adminRules||!d||monthStart(d)!==ruleMonth()||!Number.isFinite(amount)||amount<0)return;saveRule(()=>api.setSpecial(d,amount),'Preço especial salvo.');};
+$('clear-special').onclick=()=>{const d=ruleDate();if(adminRules&&d&&monthStart(d)===ruleMonth())saveRule(()=>api.setSpecial(d,null),'Preço semanal restaurado.');};
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();if(!online){notice($('login-response'),'O banco não está configurado. Use o painel de demonstração.','error');return;}const form=e.currentTarget,f=new FormData(form),b=$('login-button');b.disabled=true;notice($('login-response'),'');try{const data=await request('/auth/v1/token?grant_type=password',{method:'POST',body:{email:String(f.get('email')).trim(),password:String(f.get('password'))}});storeSession(data);if(!await api.validateAdmin()){storeSession(null);notice($('login-response'),'Conta autenticada, mas sem acesso à administração.','error');return;}form.reset();showAdmin();}catch{storeSession(null);notice($('login-response'),'Não foi possível entrar. Confira o e-mail, senha e autorização da conta.','error');}finally{b.disabled=false;}});
 $('demo-login').onclick=()=>{if(!online)showAdmin();};
 $('sign-out').onclick=async()=>{if(online&&session){try{await request('/auth/v1/logout',{method:'POST',token:await token()});}catch{}}storeSession(null);showLogin();};
